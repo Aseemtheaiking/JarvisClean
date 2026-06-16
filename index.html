@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Gesture AR v5</title>
+
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #000;
+      font-family: 'Courier New', Courier, monospace;
+    }
+
+    #container {
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+
+    #webcam {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      z-index: 1;
+    }
+
+    #canvas3d {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    /* ── HUD ─────────────────────────────────────────── */
+    #hud {
+      position: absolute;
+      top: max(20px, env(safe-area-inset-top, 20px));
+      left: 20px;
+      color: #00ffcc;
+      z-index: 3;
+      font-size: clamp(10px, 2vw, 13px);
+      line-height: 1.8;
+      background: rgba(0,0,0,0.45);
+      padding: 12px 16px;
+      border-left: 2px solid #00ffcc;
+      text-shadow: 0 0 8px rgba(0,255,204,0.7);
+      pointer-events: none;
+    }
+    #hud .label { color: rgba(0,255,204,0.5); font-size: 0.8em; letter-spacing: 0.15em; }
+    #hud .value { color: #00ffcc; }
+
+    /* ── GESTURE TAG (bottom centre) ─────────────────── */
+    #gesture-tag {
+      position: absolute;
+      bottom: max(28px, env(safe-area-inset-bottom, 28px));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 3;
+      color: #00ffcc;
+      font-size: clamp(9px, 2vw, 12px);
+      letter-spacing: 0.3em;
+      text-transform: uppercase;
+      background: rgba(0,0,0,0.5);
+      padding: 6px 16px;
+      border: 1px solid rgba(0,255,204,0.3);
+      text-shadow: 0 0 10px rgba(0,255,204,0.8);
+      pointer-events: none;
+      transition: opacity 0.3s;
+      white-space: nowrap;
+    }
+
+    /* ── LOADING ─────────────────────────────────────── */
+    #loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 20px;
+      z-index: 10;
+      background: #000;
+      color: #00ffcc;
+      font-size: clamp(13px, 3vw, 18px);
+      letter-spacing: 0.2em;
+      text-shadow: 0 0 12px #00ffcc;
+      text-align: center;
+      padding: 24px;
+    }
+    .load-bar-wrap {
+      width: min(280px, 70vw);
+      height: 2px;
+      background: rgba(0,255,204,0.12);
+      overflow: hidden;
+    }
+    .load-bar {
+      height: 100%;
+      background: linear-gradient(90deg, transparent, #00ffcc, transparent);
+      animation: sweep 1.5s linear infinite;
+    }
+    @keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+  </style>
+
+  <!-- ── EXACT SAME CDN PATTERN AS WORKING REFERENCE ── -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<div id="container">
+  <div id="loading">
+    <div>INITIALISING GESTURE AR</div>
+    <div class="load-bar-wrap"><div class="load-bar"></div></div>
+    <div style="font-size:0.6em;opacity:0.5;letter-spacing:0.15em">LOADING HAND TRACKING MODEL</div>
+  </div>
+
+  <div id="hud">
+    <div class="label">GESTURE AR v5</div>
+    <div><span class="label">MODE &nbsp;</span><span class="value" id="h-mode">IDLE</span></div>
+    <div><span class="label">HANDS </span><span class="value" id="h-hands">0</span></div>
+    <div><span class="label">SCALE </span><span class="value" id="h-scale">1.00</span></div>
+    <div><span class="label">PINCH </span><span class="value" id="h-pinch">0.00</span></div>
+  </div>
+
+  <div id="gesture-tag">SHOW YOUR HAND</div>
+
+  <video id="webcam" autoplay playsinline muted></video>
+  <canvas id="canvas3d"></canvas>
+</div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────────────
+// DOM
+// ─────────────────────────────────────────────────────────────────────────────
+const videoEl    = document.getElementById('webcam');
+const canvasEl   = document.getElementById('canvas3d');
+const loadingEl  = document.getElementById('loading');
+const hMode      = document.getElementById('h-mode');
+const hHands     = document.getElementById('h-hands');
+const hScale     = document.getElementById('h-scale');
+const hPinch     = document.getElementById('h-pinch');
+const gestureTag = document.getElementById('gesture-tag');
+
+let W = window.innerWidth;
+let H = window.innerHeight;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// THREE.JS SETUP
+// ─────────────────────────────────────────────────────────────────────────────
+const scene    = new THREE.Scene();
+const camera3d = new THREE.PerspectiveCamera(60, W / H, 0.1, 1000);
+camera3d.position.z = 5;
+
+const renderer = new THREE.WebGLRenderer({ canvas: canvasEl, alpha: true, antialias: true });
+renderer.setSize(W, H);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+window.addEventListener('resize', () => {
+  W = window.innerWidth; H = window.innerHeight;
+  camera3d.aspect = W / H;
+  camera3d.updateProjectionMatrix();
+  renderer.setSize(W, H);
+});
+
+// ── Lights ───────────────────────────────────────────────────────────────────
+const ambientLight = new THREE.AmbientLight(0x003344, 2.5);
+scene.add(ambientLight);
+
+const keyLight = new THREE.PointLight(0x00ffcc, 3, 60);
+keyLight.position.set(3, 4, 4);
+scene.add(keyLight);
+
+const fillLight = new THREE.PointLight(0x0044ff, 2, 40);
+fillLight.position.set(-4, -2, 3);
+scene.add(fillLight);
+
+const rimLight = new THREE.PointLight(0x00aaff, 1.5, 30);
+rimLight.position.set(0, -5, 2);
+scene.add(rimLight);
+
+// ── Main shape group ─────────────────────────────────────────────────────────
+const shapeGroup = new THREE.Group();
+shapeGroup.visible = false;
+scene.add(shapeGroup);
+
+const cubeGeo = new THREE.BoxGeometry(1, 1, 1);
+const cubeMat = new THREE.MeshStandardMaterial({
+  color:     0x001a33,
+  emissive:  0x0044aa,
+  emissiveIntensity: 0.9,
+  metalness: 0.95,
+  roughness: 0.04,
+  transparent: true,
+  opacity: 0.72,
+});
+const cubeMesh = new THREE.Mesh(cubeGeo, cubeMat);
+shapeGroup.add(cubeMesh);
+
+// Crisp wireframe overlay
+const edgeMat = new THREE.LineBasicMaterial({ color: 0x00ffcc, transparent: true, opacity: 0.9 });
+const edgeMesh = new THREE.LineSegments(new THREE.EdgesGeometry(cubeGeo), edgeMat);
+shapeGroup.add(edgeMesh);
+
+// Glowing corner dots
+const dotGeo = new THREE.SphereGeometry(0.038, 8, 8);
+const dotMat = new THREE.MeshBasicMaterial({ color: 0x00ffcc });
+[[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+ [-1,-1, 1],[1,-1, 1],[1,1, 1],[-1,1, 1]].forEach(([x,y,z]) => {
+  const d = new THREE.Mesh(dotGeo, dotMat.clone());
+  d.position.set(x * 0.5, y * 0.5, z * 0.5);
+  shapeGroup.add(d);
+});
+
+// ── Contact shadow (squish) ───────────────────────────────────────────────────
+const shadowMesh = new THREE.Mesh(
+  new THREE.CircleGeometry(0.5, 48),
+  new THREE.MeshBasicMaterial({
+    color: 0x00aaff,
+    transparent: true,
+    opacity: 0,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  })
+);
+shadowMesh.rotation.x = -Math.PI / 2;
+scene.add(shadowMesh);
+
+// ── Holographic bounding box ─────────────────────────────────────────────────
+const boundMat = new THREE.LineBasicMaterial({ color: 0x00ffcc, transparent: true, opacity: 0.15 });
+const boundBox = new THREE.LineSegments(
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(2.6, 2.6, 2.6)), boundMat
+);
+scene.add(boundBox);
+
+// Axis lines stretching to screen edges
+function makeAxisLine(x1,y1,z1, x2,y2,z2, op) {
+  const g = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(x1,y1,z1), new THREE.Vector3(x2,y2,z2)
+  ]);
+  return new THREE.Line(g, new THREE.LineBasicMaterial({ color:0x00ffcc, transparent:true, opacity:op }));
+}
+scene.add(makeAxisLine(-10,0,0, -1.3,0,0, 0.08)); scene.add(makeAxisLine(10,0,0, 1.3,0,0, 0.08));
+scene.add(makeAxisLine(0,-10,0, 0,-1.3,0, 0.08)); scene.add(makeAxisLine(0,10,0, 0,1.3,0, 0.08));
+
+// ── Two-hand energy beam ──────────────────────────────────────────────────────
+const beamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+const beamMat = new THREE.LineBasicMaterial({ color: 0xffd600, transparent: true, opacity: 0 });
+const beamLine = new THREE.Line(beamGeo, beamMat);
+scene.add(beamLine);
+
+// ── Pulsing ring ──────────────────────────────────────────────────────────────
+const ringMat = new THREE.MeshBasicMaterial({
+  color: 0x00ffcc, transparent: true, opacity: 0.08, side: THREE.DoubleSide
+});
+const ringMesh = new THREE.Mesh(new THREE.RingGeometry(1.28, 1.35, 80), ringMat);
+scene.add(ringMesh);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HAND SKELETON (two hands)
+// ─────────────────────────────────────────────────────────────────────────────
+const HAND_CONN = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17],
+];
+
+function createSkeleton(jointColor, boneColor) {
+  const jGeo = new THREE.SphereGeometry(0.018, 6, 6);
+  const joints = Array.from({length:21}, () => {
+    const m = new THREE.Mesh(jGeo, new THREE.MeshBasicMaterial({ color:jointColor, transparent:true, opacity:0.7 }));
+    m.visible = false;
+    scene.add(m);
+    return m;
+  });
+  const bones = HAND_CONN.map(() => {
+    const g = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+    const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color:boneColor, transparent:true, opacity:0.28 }));
+    l.visible = false;
+    scene.add(l);
+    return l;
+  });
+  return { joints, bones };
+}
+
+const skeletons = [
+  createSkeleton(0x00ffcc, 0x00aacc),   // hand 0 — cyan
+  createSkeleton(0xffdd00, 0xccaa00),   // hand 1 — gold
+];
+
+// ─────────────────────────────────────────────────────────────────────────────
+// COORDINATE MAPPING  (same formula as working reference, just extracted)
+// ─────────────────────────────────────────────────────────────────────────────
+function mpToWorld(lm) {
+  return {
+    x: (1 - lm.x * 2) * (W / H) * 2.2,
+    y: (1 - lm.y * 2) * 2.2,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GESTURE HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+function pinchDist(lms) {
+  const a = lms[4], b = lms[8];
+  return Math.sqrt((a.x-b.x)**2 + (a.y-b.y)**2 + (a.z-b.z)**2);
+}
+
+// Index up, middle+ring+pinky curled → pointing
+function isPointing(lms) {
+  return lms[8].y < lms[6].y && lms[12].y > lms[10].y && lms[16].y > lms[14].y;
+}
+
+// Draw one skeleton from landmarks
+function drawSkeleton(sk, lms) {
+  lms.forEach((lm, i) => {
+    const w = mpToWorld(lm);
+    sk.joints[i].position.set(w.x, w.y, -0.5);
+    sk.joints[i].visible = true;
+    sk.joints[i].scale.setScalar(i === 4 || i === 8 ? 2.0 : 1.0);
+  });
+  HAND_CONN.forEach(([a,b], idx) => {
+    const wA = mpToWorld(lms[a]), wB = mpToWorld(lms[b]);
+    const pos = sk.bones[idx].geometry.attributes.position;
+    pos.setXYZ(0, wA.x, wA.y, -0.5);
+    pos.setXYZ(1, wB.x, wB.y, -0.5);
+    pos.needsUpdate = true;
+    sk.bones[idx].visible = true;
+  });
+}
+
+function hideSkeleton(sk) {
+  sk.joints.forEach(j => j.visible = false);
+  sk.bones.forEach(b => b.visible = false);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SMOOTHED STATE  — everything lives here; nothing resets on frame drop
+// ─────────────────────────────────────────────────────────────────────────────
+// Position
+let posX = 0, posY = 0;           // current (smoothed) world position
+let tgtX = 0, tgtY = 0;           // target
+
+// Rotation accumulator (never resets)
+let rotX = 0, rotY = 0;
+
+// Spin: target spin rate (rad per render call), smoothed toward
+let spinRateY = 0.012;             // idle
+let spinRateX = 0.005;
+let tgtSpinY  = 0.012;
+let tgtSpinX  = 0.005;
+
+// Uniform scale (from dominant pinch OR two-hand distance)
+let uniScale   = 1.0;
+let tgtUniScale = 1.0;
+
+// Non-uniform stretch (X and Y axes), independent of uniform scale
+let stretchX = 1.0, tgtStretchX = 1.0;
+let stretchY = 1.0, tgtStretchY = 1.0;
+
+// Squish: Y compression, driven by off-hand pinch
+// 1.0 = normal, 0.15 = fully squished flat
+let squishY    = 1.0;
+let tgtSquishY = 1.0;
+
+// Two-hand angle for rotation delta
+let prevTwoAngle = null;
+
+// "last seen" timer — prevents snap-to-tiny on brief dropouts
+let handSeenTimer = 0;     // frames since hand last seen
+const GRACE_FRAMES = 8;   // hold last state for this many frames
+
+// Mode string
+let currentMode = 'IDLE';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LERP HELPER
+// ─────────────────────────────────────────────────────────────────────────────
+function lp(cur, tgt, t) { return cur + (tgt - cur) * t; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MEDIAPIPE RESULT HANDLER
+// ─────────────────────────────────────────────────────────────────────────────
+let time = 0; // manual time accumulator (incremented per render call)
+
+function onHandResults(results) {
+  time += 0.016; // ~60 fps tick
+
+  // Ambient scene animation (always runs)
+  boundBox.rotation.y += 0.0018;
+  boundBox.rotation.x += 0.0007;
+  ringMesh.rotation.z += 0.004;
+  boundMat.opacity = 0.10 + Math.sin(time * 1.8) * 0.04;
+  ringMat.opacity  = 0.06 + Math.sin(time * 2.3) * 0.03;
+  keyLight.intensity  = 2.8 + Math.sin(time * 2.2) * 0.6;
+  fillLight.intensity = 1.8 + Math.sin(time * 1.6) * 0.4;
+
+  const lmArr = results.multiHandLandmarks  || [];
+  const hnArr = results.multiHandedness     || [];
+  const n     = lmArr.length;
+
+  hHands.textContent = String(n);
+
+  // ── No hands ──────────────────────────────────────────────────────────────
+  if (n === 0) {
+    handSeenTimer++;
+    // Grace period: keep rendering with last state for a few frames
+    // so brief occlusion doesn't snap the scale to tiny
+    if (handSeenTimer > GRACE_FRAMES) {
+      shapeGroup.visible = false;
+      beamMat.opacity    = 0;
+      skeletons.forEach(hideSkeleton);
+      currentMode = 'IDLE';
+      hMode.textContent = 'IDLE';
+      gestureTag.textContent = 'SHOW YOUR HAND';
+      // Gently return targets to neutral (doesn't snap, just drifts)
+      tgtStretchX = 1.0; tgtStretchY = 1.0;
+      tgtSquishY  = 1.0;
+      tgtSpinY    = 0.012; tgtSpinX = 0.005;
+    }
+    renderer.render(scene, camera3d);
+    return;
+  }
+
+  handSeenTimer = 0;
+  shapeGroup.visible = true;
+
+  // ── Identify dominant / off hand ──────────────────────────────────────────
+  // MediaPipe labels from its perspective (mirrored).
+  // We treat "Right" (mp label) = user's right = typically dominant.
+  // We let the first hand seen be dominant, store its mp-label.
+  // If only one hand, it's always dominant.
+  // Two hands: the one labelled differently is the off-hand.
+
+  let domIdx = 0, offIdx = -1;
+  if (n === 2) {
+    // Prefer whichever was labelled 'Right' in mp space as dominant
+    const labels = hnArr.map(h => h.label);
+    const rightIdx = labels.indexOf('Right');
+    domIdx = rightIdx >= 0 ? rightIdx : 0;
+    offIdx = domIdx === 0 ? 1 : 0;
+  }
+
+  const domLms = lmArr[domIdx];
+  const offLms = offIdx >= 0 ? lmArr[offIdx] : null;
+
+  // Draw skeletons
+  drawSkeleton(skeletons[0], domLms);
+  if (offLms) drawSkeleton(skeletons[1], offLms);
+  else        hideSkeleton(skeletons[1]);
+
+  // ── Dominant hand position → shape follows index-thumb midpoint ───────────
+  const idx = domLms[8], thm = domLms[4];
+  const midLm = { x: (idx.x + thm.x) * 0.5, y: (idx.y + thm.y) * 0.5 };
+  const midW  = mpToWorld(midLm);
+  tgtX = midW.x;
+  tgtY = midW.y;
+
+  // Smooth position (same as reference, 0.22 feels premium)
+  posX = lp(posX, tgtX, 0.22);
+  posY = lp(posY, tgtY, 0.22);
+  shapeGroup.position.set(posX, posY, 0);
+
+  // ── Dominant pinch distance ───────────────────────────────────────────────
+  const pd = pinchDist(domLms);
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // TWO-HAND MODE
+  // ─────────────────────────────────────────────────────────────────────────
+  if (offLms) {
+    currentMode = 'TWO HAND';
+
+    // Palm proxies (landmark 9 = middle-finger MCP, centre of palm)
+    const dp = mpToWorld(domLms[9]);
+    const op = mpToWorld(offLms[9]);
+
+    // Energy beam between palms
+    const bp = beamLine.geometry.attributes.position;
+    bp.setXYZ(0, dp.x, dp.y, -0.5);
+    bp.setXYZ(1, op.x, op.y, -0.5);
+    bp.needsUpdate = true;
+    beamMat.opacity = 0.45 + Math.sin(time * 10) * 0.15;
+
+    // Centre of two palms drives shape position
+    tgtX = (dp.x + op.x) * 0.5;
+    tgtY = (dp.y + op.y) * 0.5;
+    posX = lp(posX, tgtX, 0.18);
+    posY = lp(posY, tgtY, 0.18);
+    shapeGroup.position.set(posX, posY, 0);
+
+    // ── ROTATION: angle between palms, delta applied to rotY ─────────────
+    const angle = Math.atan2(op.y - dp.y, op.x - dp.x);
+    if (prevTwoAngle !== null) {
+      let da = angle - prevTwoAngle;
+      if (da >  Math.PI) da -= Math.PI * 2;
+      if (da < -Math.PI) da += Math.PI * 2;
+      rotY += da * 2.4;
+      // Vertical tilt
+      const tiltDelta = (op.y - dp.y) * 0.015;
+      rotX += tiltDelta;
+    }
+    prevTwoAngle = angle;
+
+    // Suppress auto-spin during two-hand rotate
+    tgtSpinY = 0;
+    tgtSpinX = 0;
+
+    // ── STRETCH: separation distance & axis ───────────────────────────────
+    // Normalised separation (0..~0.8 in mp space)
+    const normDx = Math.abs(domLms[9].x - offLms[9].x);
+    const normDy = Math.abs(domLms[9].y - offLms[9].y);
+    const sepAngle = Math.atan2(normDy, normDx); // 0=horiz, PI/2=vert
+
+    // Detect primary axis
+    const AXIS_THRESH = Math.PI / 5; // ~36°
+    const isHoriz = sepAngle < AXIS_THRESH;
+    const isVert  = sepAngle > Math.PI / 2 - AXIS_THRESH;
+
+    if (isHoriz) {
+      // ── STRETCH X ────────────────────────────────────────────────────
+      // Map normDx [0 .. 0.6] → stretch [1 .. 3.5]
+      const sf = clamp(1 + normDx * 4.2, 0.6, 3.5);
+      tgtStretchX = sf;
+      // Volume-conserving squash on Y and Z
+      tgtStretchY = clamp(1 / Math.sqrt(sf), 0.3, 1.0);
+      tgtSquishY  = 1.0; // clear squish in two-hand mode
+      currentMode = 'STRETCH X';
+      gestureTag.textContent = 'STRETCH X';
+
+    } else if (isVert) {
+      // ── STRETCH Y ────────────────────────────────────────────────────
+      const sf = clamp(1 + normDy * 4.2, 0.6, 3.5);
+      tgtStretchY = sf;
+      tgtStretchX = clamp(1 / Math.sqrt(sf), 0.3, 1.0);
+      tgtSquishY  = 1.0;
+      currentMode = 'STRETCH Y';
+      gestureTag.textContent = 'STRETCH Y';
+
+    } else {
+      // ── UNIFORM SCALE FROM DISTANCE ───────────────────────────────────
+      // Diagonal or mid-angle = uniform pinch/expand
+      const dist2h = Math.sqrt(normDx * normDx + normDy * normDy);
+      // Map [0.05 .. 0.65] → scale [0.3 .. 3.2]
+      const uScale = clamp(0.3 + (dist2h - 0.05) / 0.60 * 2.9, 0.3, 3.2);
+      tgtUniScale = uScale;
+      tgtStretchX = 1.0;
+      tgtStretchY = 1.0;
+      tgtSquishY  = 1.0;
+      currentMode = 'SCALE';
+      gestureTag.textContent = 'UNIFORM SCALE';
+    }
+
+    hMode.textContent = currentMode;
+
+  } else {
+    // ─────────────────────────────────────────────────────────────────────
+    // ONE HAND
+    // ─────────────────────────────────────────────────────────────────────
+    prevTwoAngle = null;
+    beamMat.opacity = 0;
+
+    // On leaving two-hand mode, smoothly return stretch to neutral
+    tgtStretchX = 1.0;
+    tgtStretchY = 1.0;
+    tgtSquishY  = 1.0;
+
+    if (isPointing(domLms)) {
+      // ── SPIN ───────────────────────────────────────────────────────────
+      // Point with index finger → hyper spin
+      // Speed ramps up over ~1 second, snappy onset
+      tgtSpinY  = 0.22;   // rad per frame at ~60fps ≈ ~13 rad/s
+      tgtSpinX  = 0.04;
+      currentMode = 'SPIN';
+      gestureTag.textContent = 'SPIN';
+
+      // Position follows index tip when pointing (feels like you're aiming)
+      const idxW = mpToWorld(domLms[8]);
+      tgtX = idxW.x; tgtY = idxW.y;
+
+    } else {
+      // ── SCALE (pinch) ──────────────────────────────────────────────────
+      // Map pd [0.02 .. 0.40] → scale [0.18 .. 2.5]
+      // Use a slightly eased curve so small pinch = dramatic shrink
+      const t = clamp((pd - 0.02) / 0.38, 0, 1);
+      const easedT = t * t * (3 - 2 * t);   // smoothstep
+      tgtUniScale = 0.18 + easedT * 2.32;
+
+      // Return to calm spin
+      tgtSpinY  = 0.012;
+      tgtSpinX  = 0.005;
+      currentMode = 'SCALE';
+      gestureTag.textContent = 'SCALE';
+    }
+
+    hMode.textContent = currentMode;
+  }
+
+  // ── SQUISH — off-hand alone OR override ───────────────────────────────────
+  // (Only active when we have exactly ONE hand and it's the off-hand.
+  //  We detect this if mp labels it 'Left' and dominant was 'Right'.)
+  //
+  // Actually: we make squish available on the SECOND visible hand whenever
+  // it's detected separately — or on the sole hand if user flips.
+  // Simplest reliable approach: if n===1 and the single hand is labelled
+  // opposite to dominant, treat as off-hand → squish.
+  if (n === 1 && hnArr[0] && hnArr[0].label === 'Left') {
+    // Off-hand alone → SQUISH MODE
+    // Pinch distance maps to Y compression
+    // Open (pd ≈ 0.3) → no squish; pinched (pd ≈ 0.03) → very squished
+    const squishT = clamp((0.32 - pd) / 0.29, 0, 1);
+    // Apply ease-in so the last bit of pinch really slams it flat
+    const easedSq = squishT * squishT;
+    tgtSquishY  = lp(1.0, 0.12, easedSq);
+    tgtUniScale = 1.0; // don't scale — just squish
+    tgtSpinY    = 0.006; // very slow rotation while squished (feels physical)
+    tgtSpinX    = 0.003;
+    currentMode = 'SQUISH';
+    gestureTag.textContent = 'SQUISH';
+    hMode.textContent = currentMode;
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // APPLY SMOOTHED VALUES TO SCENE
+  // ─────────────────────────────────────────────────────────────────────────
+
+  // Smooth spin rates
+  spinRateY = lp(spinRateY, tgtSpinY, 0.06);
+  spinRateX = lp(spinRateX, tgtSpinX, 0.06);
+
+  // Accumulate rotation — never resets
+  rotX += spinRateX;
+  rotY += spinRateY;
+  shapeGroup.rotation.set(rotX, rotY, 0);
+
+  // Smooth scale values
+  uniScale  = lp(uniScale,  tgtUniScale,  0.10);
+  stretchX  = lp(stretchX,  tgtStretchX,  0.10);
+  stretchY  = lp(stretchY,  tgtStretchY,  0.10);
+  squishY   = lp(squishY,   tgtSquishY,   0.14);
+
+  const finalX = uniScale * stretchX;
+  const finalY = uniScale * stretchY * squishY;
+  const finalZ = uniScale;
+  shapeGroup.scale.set(finalX, finalY, finalZ);
+
+  // ── Contact shadow (squish illusion) ─────────────────────────────────────
+  const squishAmount = clamp(1 - squishY, 0, 1);
+  shadowMesh.material.opacity = squishAmount * 0.5;
+  if (squishAmount > 0.01) {
+    // Place shadow just below the bottom face of the squished shape
+    const bottomY = posY - (finalY * 0.52);
+    shadowMesh.position.set(posX, bottomY, 0);
+    // Shadow widens as object squishes (displaced material spreads out)
+    shadowMesh.scale.setScalar(finalX * (1.2 + squishAmount * 2.0));
+  }
+
+  // ── Emissive colour per mode ──────────────────────────────────────────────
+  if (currentMode === 'SPIN') {
+    cubeMat.emissive.setHex(0x0055dd);
+    edgeMat.color.setHex(0x44ddff);
+    cubeMat.emissiveIntensity = 1.1 + Math.sin(time * 6) * 0.2;
+  } else if (currentMode === 'SQUISH') {
+    // Warm amber when squished — tactile, physical
+    const sq = squishAmount;
+    cubeMat.emissive.setRGB(0.08 + sq * 0.35, 0.12 + sq * 0.06, 0.45 - sq * 0.3);
+    edgeMat.color.setHex(0x00ffcc);
+    cubeMat.emissiveIntensity = 0.9 + sq * 0.5;
+  } else if (currentMode === 'TWO HAND' || currentMode.startsWith('STRETCH')) {
+    cubeMat.emissive.setHex(0x002266);
+    edgeMat.color.setHex(0xffd600);
+    cubeMat.emissiveIntensity = 0.9;
+  } else {
+    cubeMat.emissive.setHex(0x0044aa);
+    edgeMat.color.setHex(0x00ffcc);
+    cubeMat.emissiveIntensity = 0.85 + Math.sin(time * 2.5) * 0.15;
+  }
+
+  // HUD update
+  hScale.textContent = uniScale.toFixed(2);
+  hPinch.textContent = pd.toFixed(3);
+
+  renderer.render(scene, camera3d);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MEDIAPIPE INIT  (exact same pattern as working reference)
+// ─────────────────────────────────────────────────────────────────────────────
+function initMediaPipe() {
+  const hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+  });
+
+  hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.65,
+    minTrackingConfidence: 0.60,
+  });
+
+  hands.onResults(onHandResults);
+
+  const camUtils = new Camera(videoEl, {
+    onFrame: async () => { await hands.send({ image: videoEl }); },
+    width:  1280,
+    height: 720,
+  });
+
+  camUtils.start().then(() => {
+    loadingEl.style.display = 'none';
+  });
+}
+
+initMediaPipe();
+</script>
+</body>
+</html>
